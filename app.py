@@ -4,6 +4,12 @@ import os
 import base64
 import textwrap
 from dotenv import load_dotenv
+from media_downloader import (
+    download_and_trim_ashirwad,
+    fetch_video_info,
+    format_mmss,
+    DownloadError,
+)
 
 load_dotenv()
 
@@ -281,7 +287,7 @@ st.sidebar.metric(label="Spiritual Concepts", value=len(all_categories))
 gujarati_count = sum(1 for v in index_data.values() if v.get('summary_gu'))
 st.sidebar.metric(label="Gujarati Summaries", value=f"{gujarati_count} / {len(index_data)}")
 
-if st.sidebar.button("🔄 Refresh Database", use_container_width=True):
+if st.sidebar.button("🔄 Refresh Database", width="stretch"):
     st.cache_data.clear()
     st.rerun()
 
@@ -348,112 +354,298 @@ if not index_data:
 
 st.divider()
 
-# Search & Filter Controls
-col1, col2 = st.columns([1, 2])
-with col1:
-    selected_cats = st.multiselect(
-        "🏷️ Filter by Spiritual Concept",
-        options=all_categories,
-        placeholder="e.g. Samp, Ekta, Mahima, Satsang"
+def _get_youtube_cookies():
+    try:
+        if hasattr(st, "secrets") and "YOUTUBE_COOKIES" in st.secrets:
+            return str(st.secrets["YOUTUBE_COOKIES"])
+    except Exception:
+        pass
+    return os.getenv("YOUTUBE_COOKIES", "")
+
+
+def render_download_trim_widget(video_url, video_title, key_prefix, show_duration_btn=False):
+    """Shared UI widget for downloading and trimming an Ashirwad into MP3 or MP4."""
+    state_dl_key = f"dl_ready_{key_prefix}"
+    state_dur_key = f"dur_info_{key_prefix}"
+
+    if show_duration_btn:
+        if st.button("⏱️ Check Length", key=f"chk_len_{key_prefix}"):
+            with st.spinner("Checking video length..."):
+                try:
+                    info = fetch_video_info(video_url, cookie_text=_get_youtube_cookies())
+                    st.session_state[state_dur_key] = info
+                except DownloadError as err:
+                    st.error(str(err))
+        if state_dur_key in st.session_state:
+            dur = st.session_state[state_dur_key].get("duration", 0)
+            if dur > 0:
+                st.info(f"Total Duration: **{format_mmss(dur)}** ({dur}s)")
+
+    media_choice = st.radio(
+        "Format:",
+        options=["🎵 MP3 (Audio)", "🎬 MP4 (Video)"],
+        horizontal=True,
+        key=f"fmt_{key_prefix}",
     )
-with col2:
-    search_query = st.text_input(
-        "🔍 Search Discourses (English Keywords)",
-        placeholder="e.g. youth, unity, London, Paris, forgiveness, seva, katha"
+    media_format = "MP3" if media_choice.startswith("🎵") else "MP4"
+
+    trim_enabled = st.checkbox(
+        "✂️ Trim specific part (Min:Sec → Min:Sec)",
+        value=False,
+        key=f"trim_{key_prefix}",
     )
 
-# Filtering logic
-results = []
-for vid_id, data in index_data.items():
-    match_cat = True
-    match_text = True
-    
-    if selected_cats:
-        match_cat = any(c in data.get('categories', []) for c in selected_cats)
-        
-    if search_query:
-        q = search_query.lower()
-        title_match = q in data.get('title', '').lower()
-        summary_en_match = q in data.get('summary', '').lower()
-        summary_gu_match = q in data.get('summary_gu', '').lower()
-        match_text = title_match or summary_en_match or summary_gu_match
-        
-    if match_cat and match_text:
-        # Keep track of video id
-        data_copy = dict(data)
-        data_copy['id'] = vid_id
-        results.append(data_copy)
+    start_sec = 0
+    end_sec = 0
+    if trim_enabled:
+        t_c1, t_c2, t_c3, t_c4 = st.columns(4)
+        with t_c1:
+            s_min = st.number_input("From Min", min_value=0, max_value=600, value=0, step=1, key=f"smin_{key_prefix}")
+        with t_c2:
+            s_sec = st.number_input("From Sec", min_value=0, max_value=59, value=0, step=1, key=f"ssec_{key_prefix}")
+        with t_c3:
+            e_min = st.number_input("To Min", min_value=0, max_value=600, value=1, step=1, key=f"emin_{key_prefix}")
+        with t_c4:
+            e_sec = st.number_input("To Sec", min_value=0, max_value=59, value=0, step=1, key=f"esec_{key_prefix}")
 
-# Pagination for snappy browsing
-RESULTS_PER_PAGE = 20
-total_pages = max(1, (len(results) + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE)
-
-p_col1, p_col2 = st.columns([2, 1])
-with p_col1:
-    st.write(f"Showing **{len(results)}** discourses matching your criteria")
-with p_col2:
-    current_page = st.number_input(f"Page (of {total_pages})", min_value=1, max_value=total_pages, value=1, step=1)
-
-start_idx = (current_page - 1) * RESULTS_PER_PAGE
-page_results = results[start_idx : start_idx + RESULTS_PER_PAGE]
-
-# Render Results
-for res in page_results:
-    vid_id = res.get('id', '')
-    categories_html = "".join([f'<span class="category-badge">{cat}</span>' for cat in res.get('categories', [])])
-    if not categories_html:
-        categories_html = '<span class="category-badge" style="color:#94a3b8; border-color:#64748b;">Uncategorized</span>'
-        
-    is_gujarati = (lang_choice == "ગુજરાતી (Gujarati)")
-    
-    # Handle Gujarati summary (cached live translation if not yet backfilled)
-    if is_gujarati:
-        if res.get('summary_gu'):
-            summary_text = res['summary_gu']
+        start_sec = int(s_min) * 60 + int(s_sec)
+        end_sec = int(e_min) * 60 + int(e_sec)
+        if end_sec <= start_sec:
+            st.warning("⚠️ End time (`To`) must be strictly after Start time (`From`).")
         else:
-            # Dynamically translate on the fly!
-            summary_text = translate_on_the_fly(res.get('summary', ''))
-            # Save translated version back to the loaded index so it doesn't need to re-fetch
-            res['summary_gu'] = summary_text
-        lang_badge = "🇮🇳 ગુજરાતી સારાંશ"
-    else:
-        summary_text = res.get('summary', 'No summary available.')
-        lang_badge = "🇬🇧 English Summary"
+            clip_len = end_sec - start_sec
+            st.caption(f"Selected segment: **{format_mmss(start_sec)} → {format_mmss(end_sec)}** (Clip length: {format_mmss(clip_len)})")
 
-    thumbnail_url = f"https://img.youtube.com/vi/{vid_id}/mqdefault.jpg" if vid_id else ""
+    current_sig = (video_url, media_format, trim_enabled, start_sec, end_sec)
+    can_prepare = (not trim_enabled) or (end_sec > start_sec)
+    if st.button(
+        f"⚡ Prepare {media_format} Download",
+        key=f"prep_{key_prefix}",
+        disabled=not can_prepare,
+        width="stretch",
+    ):
+        with st.spinner(f"Processing & {'trimming ' if trim_enabled else ''}preparing {media_format}... This may take a few seconds."):
+            try:
+                file_bytes, fname, mime = download_and_trim_ashirwad(
+                    url=video_url,
+                    title=video_title,
+                    media_format=media_format,
+                    trim_enabled=trim_enabled,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    cookie_text=_get_youtube_cookies(),
+                )
+                st.session_state[state_dl_key] = {
+                    "sig": current_sig,
+                    "bytes": file_bytes,
+                    "filename": fname,
+                    "mime": mime,
+                    "size_mb": len(file_bytes) / (1024 * 1024),
+                }
+            except DownloadError as err:
+                st.error(str(err))
+            except Exception as err:
+                st.error(f"Unexpected error: {err}")
 
-    # Card layout with thumbnail on left, discourse info on right
-    card_cols = st.columns([1, 3])
-    
-    with card_cols[0]:
-        if thumbnail_url:
-            st.image(thumbnail_url, use_container_width=True)
-            
-    with card_cols[1]:
-        st.markdown(f"""
-        <h4 style="margin-top:0; margin-bottom:8px; color:#f8fafc;">
-            {res.get('title', 'Untitled Discourse')}
-        </h4>
-        <div style="margin-bottom: 8px;">
-            {categories_html}
-        </div>
-        """, unsafe_allow_html=True)
+    if state_dl_key in st.session_state:
+        ready = st.session_state[state_dl_key]
+        if ready.get("sig") == current_sig:
+            st.success(f"Ready: `{ready['filename']}` ({ready['size_mb']:.2f} MB)")
+            st.download_button(
+                label=f"📥 Save {ready['filename']}",
+                data=ready["bytes"],
+                file_name=ready["filename"],
+                mime=ready["mime"],
+                key=f"save_{key_prefix}",
+                type="primary",
+                width="stretch",
+            )
+
+
+tab_browse, tab_studio = st.tabs([
+    "📚 Browse & Search Ashirwads",
+    "✂️ Download & Trim Studio (MP3 / MP4)",
+])
+
+with tab_browse:
+    # Search & Filter Controls
+    col1, col2, col3 = st.columns([1.2, 2, 1])
+    with col1:
+        selected_cats = st.multiselect(
+            "🏷️ Filter by Spiritual Concept",
+            options=all_categories,
+            placeholder="e.g. Samp, Ekta, Mahima, Satsang"
+        )
+    with col2:
+        search_query = st.text_input(
+            "🔍 Search Discourses (English / ગુજરાતી)",
+            placeholder="e.g. youth, unity, London, Paris, forgiveness, seva, katha"
+        )
+    with col3:
+        sort_order = st.selectbox(
+            "🔃 Sort Order",
+            options=["Latest Added First", "Archive Order", "Title (A → Z)"],
+            index=0,
+        )
+
+    # Filtering logic
+    results = []
+    for vid_id, data in index_data.items():
+        match_cat = True
+        match_text = True
         
-        if summary_display_mode.startswith("Expanded"):
+        if selected_cats:
+            match_cat = any(c in data.get('categories', []) for c in selected_cats)
+            
+        if search_query:
+            q = search_query.lower()
+            title_match = q in data.get('title', '').lower()
+            summary_en_match = q in data.get('summary', '').lower()
+            summary_gu_match = q in data.get('summary_gu', '').lower()
+            match_text = title_match or summary_en_match or summary_gu_match
+            
+        if match_cat and match_text:
+            data_copy = dict(data)
+            data_copy['id'] = vid_id
+            results.append(data_copy)
+
+    if sort_order == "Latest Added First":
+        results.reverse()
+    elif sort_order == "Title (A → Z)":
+        results.sort(key=lambda x: x.get("title", "").lower())
+
+    # Pagination for snappy browsing
+    RESULTS_PER_PAGE = 20
+    total_pages = max(1, (len(results) + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE)
+
+    p_col1, p_col2 = st.columns([2, 1])
+    with p_col1:
+        st.write(f"Showing **{len(results)}** discourses matching your criteria")
+    with p_col2:
+        current_page = st.number_input(f"Page (of {total_pages})", min_value=1, max_value=total_pages, value=1, step=1)
+
+    start_idx = (current_page - 1) * RESULTS_PER_PAGE
+    page_results = results[start_idx : start_idx + RESULTS_PER_PAGE]
+
+    # Render Results
+    for res in page_results:
+        vid_id = res.get('id', '')
+        categories_html = "".join([f'<span class="category-badge">{cat}</span>' for cat in res.get('categories', [])])
+        if not categories_html:
+            categories_html = '<span class="category-badge" style="color:#94a3b8; border-color:#64748b;">Uncategorized</span>'
+            
+        is_gujarati = (lang_choice == "ગુજરાતી (Gujarati)")
+        
+        if is_gujarati:
+            if res.get('summary_gu'):
+                summary_text = res['summary_gu']
+            else:
+                summary_text = translate_on_the_fly(res.get('summary', ''))
+                res['summary_gu'] = summary_text
+            lang_badge = "🇮🇳 ગુજરાતી સારાંશ"
+        else:
+            summary_text = res.get('summary', 'No summary available.')
+            lang_badge = "🇬🇧 English Summary"
+
+        thumbnail_url = f"https://img.youtube.com/vi/{vid_id}/mqdefault.jpg" if vid_id else ""
+
+        card_cols = st.columns([1, 3])
+        
+        with card_cols[0]:
+            if thumbnail_url:
+                st.image(thumbnail_url, width="stretch")
+                
+        with card_cols[1]:
             st.markdown(f"""
-            <div class="summary-box">
-                <strong style="color:#fbbf24;">{lang_badge}:</strong><br>
-                {summary_text}
+            <h4 style="margin-top:0; margin-bottom:8px; color:#f8fafc;">
+                {res.get('title', 'Untitled Discourse')}
+            </h4>
+            <div style="margin-bottom: 8px;">
+                {categories_html}
             </div>
             """, unsafe_allow_html=True)
-        else:
-            with st.expander(f"📖 Read {lang_badge} / સારાંશ વાંચો"):
-                st.write(summary_text)
-                
-        st.markdown(f"""
-        <div style="margin-top: 8px; margin-bottom: 12px;">
-            <a href="{res.get('link', '#')}" target="_blank" class="watch-btn">▶ Watch on YouTube</a>
-        </div>
-        """, unsafe_allow_html=True)
-        
-    st.divider()
+            
+            if summary_display_mode.startswith("Expanded"):
+                st.markdown(f"""
+                <div class="summary-box">
+                    <strong style="color:#fbbf24;">{lang_badge}:</strong><br>
+                    {summary_text}
+                </div>
+                """, unsafe_allow_html=True)
+            else:
+                with st.expander(f"📖 Read {lang_badge} / સારાંશ વાંચો"):
+                    st.write(summary_text)
+                    
+            st.markdown(f"""
+            <div style="margin-top: 8px; margin-bottom: 10px;">
+                <a href="{res.get('link', '#')}" target="_blank" class="watch-btn">▶ Watch on YouTube</a>
+            </div>
+            """, unsafe_allow_html=True)
+
+        with st.expander("✂️ Download / Trim (MP3 & MP4)"):
+            render_download_trim_widget(
+                video_url=res.get('link', f"https://www.youtube.com/watch?v={vid_id}"),
+                video_title=res.get('title', vid_id),
+                key_prefix=f"card_{vid_id}",
+                show_duration_btn=True,
+            )
+            
+        st.divider()
+
+with tab_studio:
+    st.subheader("✂️ Ashirwad Downloader & Trimmer (MP3 / MP4)")
+    st.caption(
+        "Pick any Ashirwad from the archive or paste any YouTube link, preview the video to note exact timestamps, "
+        "choose MP3 or MP4, and download either the full discourse or a specific trimmed clip (From Min:Sec → To Min:Sec)."
+    )
+
+    studio_source = st.radio(
+        "Select Source:",
+        options=["📖 Pick from Ashirwad Archive", "🔗 Paste Custom YouTube URL"],
+        horizontal=True,
+        key="studio_source_mode",
+    )
+
+    studio_url = ""
+    studio_title = "Guruhari_Ashirwad"
+
+    if studio_source.startswith("📖"):
+        ordered_items = list(reversed(list(index_data.items())))
+        option_labels = [f"{info.get('title', vid_id)} [{vid_id}]" for vid_id, info in ordered_items]
+        if option_labels:
+            selected_label = st.selectbox(
+                "Search & Choose Ashirwad Discourse:",
+                options=option_labels,
+                index=0,
+                key="studio_select_ashirwad",
+            )
+            sel_vid_id = selected_label.rsplit("[", 1)[-1].rstrip("]")
+            sel_info = index_data.get(sel_vid_id, {})
+            studio_url = sel_info.get("link") or f"https://www.youtube.com/watch?v={sel_vid_id}"
+            studio_title = sel_info.get("title") or sel_vid_id
+    else:
+        custom_url = st.text_input(
+            "Paste YouTube Video URL:",
+            placeholder="https://www.youtube.com/watch?v=...",
+            key="studio_custom_url",
+        ).strip()
+        custom_title = st.text_input(
+            "Custom Output Filename (Optional):",
+            value="Guruhari_Ashirwad",
+            key="studio_custom_title",
+        ).strip()
+        if custom_url:
+            studio_url = custom_url
+            studio_title = custom_title or "Guruhari_Ashirwad"
+
+    if studio_url:
+        with st.expander("📺 Preview Video (Check Timestamps)", expanded=True):
+            st.video(studio_url)
+            st.caption("Tip: Play or scrub the video above to check the exact Minute & Second you want to trim.")
+        st.markdown(f"**Selected Ashirwad:** {studio_title}")
+        render_download_trim_widget(
+            video_url=studio_url,
+            video_title=studio_title,
+            key_prefix="studio_main",
+            show_duration_btn=True,
+        )

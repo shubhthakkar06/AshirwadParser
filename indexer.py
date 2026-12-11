@@ -1,8 +1,12 @@
 import os
+import re
 import sys
 import json
 import time
+import shutil
 import tempfile
+import http.cookiejar
+import requests
 import yt_dlp
 from dotenv import load_dotenv
 from youtube_transcript_api import YouTubeTranscriptApi
@@ -12,6 +16,16 @@ from google import genai
 from google.genai import types
 
 load_dotenv()
+
+# Ensure Homebrew / local bin paths are available even under launchd/cron
+for extra_bin in ("/opt/homebrew/bin", "/usr/local/bin"):
+    if os.path.isdir(extra_bin) and extra_bin not in os.environ.get("PATH", ""):
+        os.environ["PATH"] = f"{extra_bin}:{os.environ.get('PATH', '')}"
+
+def get_ffmpeg_path():
+    return shutil.which("ffmpeg") or (
+        "/opt/homebrew/bin/ffmpeg" if os.path.exists("/opt/homebrew/bin/ffmpeg") else None
+    )
 
 INDEX_FILE = "baps_video_index.json"
 PLAYLIST_URL = os.getenv("PLAYLIST_URL", "https://www.youtube.com/playlist?list=PLOX7n0cygMYA19eaokQqliIzEhz--1BoK")
@@ -34,6 +48,7 @@ gemini_api_keys = [k.strip() for k in gemini_keys_env.split(",") if k.strip()]
 current_gemini_idx = 0
 
 IS_ONCE_MODE = (os.getenv("RUN_ONCE", "false").lower() in ("true", "1") or "--once" in sys.argv)
+AUTO_GIT_SYNC = (os.getenv("AUTO_GIT_SYNC", "false").lower() in ("true", "1") or "--sync" in sys.argv)
 MAX_BATCH_SIZE = int(os.getenv("MAX_BATCH_SIZE", "25"))
 ALL_APIS_EXHAUSTED = False
 
@@ -41,7 +56,7 @@ print(f"API Setup: {len(groq_api_keys)} Groq key(s), {len(gemini_api_keys)} Gemi
 
 def get_groq_client():
     if not groq_api_keys: return None
-    return Groq(api_key=groq_api_keys[current_groq_idx])
+    return Groq(api_key=groq_api_keys[current_groq_idx], max_retries=0, timeout=25.0)
 
 def get_gemini_client():
     if not gemini_api_keys: return None
@@ -72,7 +87,7 @@ def save_index(index_data):
         json.dump(index_data, f, indent=4, ensure_ascii=False)
 
 def git_commit_and_push(total_indexed):
-    if IS_ONCE_MODE:
+    if IS_ONCE_MODE and not AUTO_GIT_SYNC:
         return
     try:
         import subprocess
@@ -93,32 +108,47 @@ def get_playlist_videos(url):
         'extract_flat': 'in_playlist',
         'quiet': True,
         'no_warnings': True,
-        'extractor_args': {
-            'youtube': {
-                'player_client': ['android', 'ios', 'web']
-            }
-        }
     }
     if os.path.exists(COOKIE_FILE):
         ydl_opts['cookiefile'] = COOKIE_FILE
     videos = []
+    seen_ids = set()
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
-            if 'entries' in info:
+            if info and 'entries' in info:
                 for entry in info['entries']:
+                    if not entry or not entry.get('id'):
+                        continue
+                    vid_id = entry['id']
+                    title = entry.get('title') or ''
+                    if vid_id in seen_ids or title in ('[Private video]', '[Deleted video]'):
+                        continue
+                    seen_ids.add(vid_id)
                     videos.append({
-                        'id': entry['id'],
-                        'title': entry['title'],
-                        'link': f"https://www.youtube.com/watch?v={entry['id']}"
+                        'id': vid_id,
+                        'title': title,
+                        'link': f"https://www.youtube.com/watch?v={vid_id}"
                     })
     except Exception as e:
         print(f"Error fetching playlist: {e}")
     return videos
 
+def _get_transcript_api():
+    if os.path.exists(COOKIE_FILE):
+        try:
+            cj = http.cookiejar.MozillaCookieJar(COOKIE_FILE)
+            cj.load(ignore_discard=True, ignore_expires=True)
+            session = requests.Session()
+            session.cookies = cj
+            return YouTubeTranscriptApi(http_client=session)
+        except Exception:
+            pass
+    return YouTubeTranscriptApi()
+
 def get_transcript(video_id):
     try:
-        t_list = YouTubeTranscriptApi().list(video_id)
+        t_list = _get_transcript_api().list(video_id)
         t = list(t_list)[0]
         if t.language_code != 'en':
             try: t = t.translate('en')
@@ -128,8 +158,14 @@ def get_transcript(video_id):
         return None
 
 def parse_gemini_json(text):
-    clean_text = text.strip().removeprefix("```json").removesuffix("```").strip()
+    clean_text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    clean_text = clean_text.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
     return json.loads(clean_text)
+
+def backfill_missing_gujarati(index, max_batch=50):
+    from backfill_gujarati import main as run_gujarati_backfill
+    save_index(index)
+    return run_gujarati_backfill(max_translations=max_batch)
 
 def analyze_text_robust(transcript_text):
     prompt = """
@@ -299,28 +335,31 @@ def index_video(video):
             'outtmpl': os.path.join(tempfile.gettempdir(), f"{vid_id}.%(ext)s"),
             'quiet': True,
             'no_warnings': True,
-            'extractor_args': {
-                'youtube': {
-                    'player_client': ['android', 'ios', 'web']
-                }
-            },
             'postprocessors': [{
                 'key': 'FFmpegExtractAudio',
                 'preferredcodec': 'm4a',
                 'preferredquality': '64',
             }]
         }
+        ffmpeg_path = get_ffmpeg_path()
+        if ffmpeg_path:
+            ydl_opts['ffmpeg_location'] = ffmpeg_path
         if os.path.exists(COOKIE_FILE):
             ydl_opts['cookiefile'] = COOKIE_FILE
         
         for download_attempt in range(3):
             try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                opts = dict(ydl_opts)
+                if download_attempt == 1:
+                    opts['extractor_args'] = {'youtube': {'player_client': ['android', 'ios', 'web']}}
+                elif download_attempt == 2:
+                    opts['format'] = 'worstaudio/best'
+                with yt_dlp.YoutubeDL(opts) as ydl:
                     ydl.download([video['link']])
                 break
             except Exception as e:
                 print(f"  -> Download error (attempt {download_attempt+1}): {e}")
-                time.sleep(5)
+                time.sleep(3)
         
         if not os.path.exists(temp_file):
             candidates = [os.path.join(tempfile.gettempdir(), f) for f in os.listdir(tempfile.gettempdir()) if f.startswith(vid_id) and f.endswith(('.m4a', '.mp3', '.opus', '.aac', '.mp4'))]
@@ -346,14 +385,17 @@ def main():
     print("Starting BAPS Playlist Indexer Run (Auto Key Rotation enabled)")
     print("==================================================")
     
+    index = load_index()
     videos = get_playlist_videos(PLAYLIST_URL)
     
     if not videos:
         print("Failed to retrieve playlist or playlist is empty.")
+        gu_updated = backfill_missing_gujarati(index, max_batch=50)
+        if gu_updated > 0:
+            git_commit_and_push(len(index))
         return 0
         
-    index = load_index()
-    print(f"Playlist contains {len(videos)} videos. Database currently has {len(index)} videos indexed.")
+    print(f"Playlist contains {len(videos)} unique videos. Database currently has {len(index)} videos indexed.")
     
     newly_indexed_count = 0
     consecutive_fails = 0
@@ -361,7 +403,8 @@ def main():
     for video in videos:
         vid_id = video['id']
         
-        if vid_id in index:
+        existing = index.get(vid_id)
+        if existing and (existing.get('summary') or existing.get('categories')):
             continue
             
         print(f"\nProcessing: {video['title']}")
@@ -405,10 +448,15 @@ def main():
         print("  -> Base Sleeping 2s...")
         time.sleep(2)
         
-    if newly_indexed_count > 0:
+    gu_updated = backfill_missing_gujarati(index, max_batch=50 if IS_ONCE_MODE else 200)
+
+    if newly_indexed_count > 0 or gu_updated > 0:
         git_commit_and_push(len(index))
 
-    pending = [v for v in videos if v['id'] not in index]
+    pending = [
+        v for v in videos
+        if v['id'] not in index or (not index[v['id']].get('summary') and not index[v['id']].get('categories'))
+    ]
     if pending:
         print(f"\n[SCAN COMPLETE] {len(pending)} video(s) pending or missed out of {len(videos)}.")
     else:

@@ -31,7 +31,8 @@ jobs:
       - name: Install Python dependencies
         run: |
           pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install --upgrade -r requirements.txt
+          pip install --upgrade yt-dlp
 
       - name: Verify API Secrets
         run: |
