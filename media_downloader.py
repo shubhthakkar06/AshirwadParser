@@ -3,11 +3,6 @@ import re
 import glob
 import shutil
 import tempfile
-import yt_dlp
-
-
-class DownloadError(Exception):
-    """User-friendly download/trim error."""
 
 
 def get_ffmpeg_path():
@@ -23,6 +18,16 @@ def get_ffmpeg_path():
                 os.environ["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
             return candidate
     return None
+
+
+# Ensure ffmpeg is on PATH before yt_dlp initializes any internal executable caches
+get_ffmpeg_path()
+
+import yt_dlp
+
+
+class DownloadError(Exception):
+    """User-friendly download/trim error."""
 
 
 def sanitize_filename(name, max_len=80):
@@ -57,13 +62,18 @@ def _prepare_cookie_file(tmp_dir, cookie_text=None):
 
 def fetch_video_info(url, cookie_text=None):
     """Fetch basic metadata (title, duration) without downloading media."""
+    ffmpeg_path = get_ffmpeg_path()
     with tempfile.TemporaryDirectory() as tmp_dir:
         cookie_file = _prepare_cookie_file(tmp_dir, cookie_text)
         opts = {
             "quiet": True,
             "no_warnings": True,
             "skip_download": True,
+            "js_runtimes": {"deno": {}, "node": {}},
+            "remote_components": ["ejs:github"],
         }
+        if ffmpeg_path:
+            opts["ffmpeg_location"] = ffmpeg_path
         if cookie_file:
             opts["cookiefile"] = cookie_file
         try:
@@ -131,6 +141,8 @@ def download_and_trim_ashirwad(
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
+            "js_runtimes": {"deno": {}, "node": {}},
+            "remote_components": ["ejs:github"],
         }
         if cookie_file:
             base_opts["cookiefile"] = cookie_file
@@ -142,7 +154,8 @@ def download_and_trim_ashirwad(
             base_opts["force_keyframes_at_cuts"] = True
 
         if fmt_upper == "MP3":
-            base_opts["format"] = "bestaudio/best"
+            primary_fmt = "bestaudio/best"
+            fallback_fmt = "bestaudio/best[ext=mp4]/best"
             base_opts["postprocessors"] = [
                 {
                     "key": "FFmpegExtractAudio",
@@ -151,23 +164,26 @@ def download_and_trim_ashirwad(
                 }
             ]
         else:
-            base_opts["format"] = (
+            primary_fmt = (
                 "bestvideo[vcodec^=avc][height<=720]+bestaudio[acodec^=mp4a]/"
                 "bestvideo[height<=720]+bestaudio/best[ext=mp4][height<=720]/best[ext=mp4]/best"
             )
+            fallback_fmt = "best[ext=mp4]/best"
             base_opts["merge_output_format"] = "mp4"
 
         attempts = [
-            dict(base_opts),
+            {**base_opts, "format": primary_fmt},
             {
                 **base_opts,
+                "format": fallback_fmt,
                 "extractor_args": {
-                    "youtube": {"player_client": ["android", "ios", "web"]}
+                    "youtube": {"player_client": ["android_vr", "tv", "web_safari"]}
                 },
             },
+            {**base_opts, "format": "bestaudio/best" if fmt_upper == "MP3" else "best"},
         ]
 
-        last_err = None
+        errors = []
         for opts in attempts:
             try:
                 # Clean partial files between attempts
@@ -191,13 +207,13 @@ def download_and_trim_ashirwad(
                     with open(target_file, "rb") as f:
                         return f.read(), download_filename, mime_type
             except Exception as e:
-                last_err = e
+                errors.append(str(e))
 
-        err_msg = str(last_err or "Unknown download failure")
-        if "not a bot" in err_msg.lower() or "sign in" in err_msg.lower():
+        combined_err = " | ".join(errors) if errors else "Unknown download failure"
+        if any(tok in combined_err.lower() for tok in ("not a bot", "sign in", "cookies")):
             raise DownloadError(
                 "YouTube blocked this cloud server IP with a bot check ('Sign in to confirm you're not a bot'). "
                 "To make downloads work from Streamlit Cloud, add `YOUTUBE_COOKIES` to Streamlit Secrets — "
                 "or run the web app locally (`streamlit run app.py`) where downloads work directly."
             )
-        raise DownloadError(f"Failed to download/trim media: {err_msg}")
+        raise DownloadError(f"Failed to download/trim media: {errors[0] if errors else combined_err}")
