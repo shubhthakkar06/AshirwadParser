@@ -96,7 +96,10 @@ def git_commit_and_push(total_indexed):
         if res.returncode != 0:
             commit_msg = f"chore(database): auto-indexed discourses (total {total_indexed} discourses)"
             subprocess.run(["git", "commit", "-m", commit_msg], check=True)
-            subprocess.run(["git", "pull", "--rebase", "origin", "main"], check=True)
+            pull = subprocess.run(["git", "pull", "--rebase", "origin", "main"])
+            if pull.returncode != 0:
+                subprocess.run(["git", "rebase", "--abort"], check=False)
+                return
             subprocess.run(["git", "push", "origin", "main"], check=True)
             print(f"  [GIT AUTO-SYNC] Successfully pushed progress to GitHub! Total in DB: {total_indexed}")
     except Exception as e:

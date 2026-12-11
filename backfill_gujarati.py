@@ -175,7 +175,10 @@ def _git_sync(total_gu, total_db):
         if res.returncode != 0:
             msg = f"chore(database): backfilled Gujarati summaries ({total_gu}/{total_db})"
             subprocess.run(["git", "commit", "-m", msg], check=True)
-            subprocess.run(["git", "pull", "--rebase", "origin", "main"], check=True)
+            pull = subprocess.run(["git", "pull", "--rebase", "origin", "main"])
+            if pull.returncode != 0:
+                subprocess.run(["git", "rebase", "--abort"], check=False)
+                return
             subprocess.run(["git", "push", "origin", "main"], check=True)
             print(f"  [GIT AUTO-SYNC] Pushed Gujarati progress ({total_gu}/{total_db}) to GitHub!")
     except Exception as e:
